@@ -1,0 +1,168 @@
+name: autoupdate
+
+on:
+  schedule:
+    # GitHub Actions minimum : toutes les 5 minutes. Le workflow sort en
+    # quelques secondes si le HEAD upstream n'a pas changé.
+    - cron: "2-59/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      validate_only:
+        description: "Run package metadata validation even if nothing changed"
+        required: false
+        default: "false"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update pkgver from upstream dev
+        id: bump
+        run: |
+          head=$(git ls-remote https://github.com/anomalyco/opencode.git refs/heads/dev | awk '{print substr($1,1,7)}')
+          old_hash=$(sed -n 's/^pkgver=.*\.g//p' PKGBUILD)
+          if [ -n "$head" ] && [ "$head" = "$old_hash" ]; then
+            echo "upstream unchanged: $head"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git clone --filter=blob:none --single-branch --branch dev https://github.com/anomalyco/opencode.git /tmp/upstream
+          git -C /tmp/upstream fetch --tags --filter=blob:none origin
+          version=$(grep -m1 '"version"' /tmp/upstream/package.json | sed 's/.*"\([^"]*\)".*/\1/')
+          base=$(git -C /tmp/upstream merge-base HEAD "v${version}")
+          rev=$(git -C /tmp/upstream rev-list --count "${base}..HEAD")
+          hash=$(git -C /tmp/upstream rev-parse --short=7 HEAD)
+          new="${version}.r${rev}.g${hash}\"
+          old=$(sed -n 's/^pkgver=//p' PKGBUILD)
+          if [ "$new" = "$old" ]; then
+            echo "pkgver is already current: $new"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          python3 - <<PY
+          import re
+          from pathlib import Path
+          new = "$new"
+          p = Path("PKGBUILD")
+          t = p.read_text()
+          t = re.sub(r"^pkgver=.*$", "pkgver=" + new, t, count=1, flags=re.M)
+          p.write_text(t)
+          p = Path(".SRCINFO")
+          t = p.read_text()
+          t = re.sub(r"^\tpkgver = .*$", "\tpkgver = " + new, t, count=1, flags=re.M)
+          p.write_text(t)
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add PKGBUILD .SRCINFO
+          git commit -m "Update pkgver"
+
+          pushed=0
+          for attempt in 1 2 3; do
+            if git push; then pushed=1; break; fi
+            git pull --rebase origin main || true
+            sleep 3
+          done
+          [ "$pushed" = 1 ]
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Check AUR
+        id: aur
+        run: |
+          if [ "${{ inputs.validate_only }}" = "true" ]; then
+            echo "validation forced by workflow_dispatch"
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          local_pkgver=$(sed -n 's/^pkgver=//p' PKGBUILD)
+          aur_dir=$(mktemp -d)
+          aur_pkgver=""
+          if git clone --depth 1 --quiet https://aur.archlinux.org/opencode-git.git "$aur_dir" 2>/dev/null; then
+            aur_pkgver=$(sed -n 's/^pkgver=//p' "$aur_dir/PKGBUILD" | head -1)
+          fi
+          rm -rf "$aur_dir"
+          if [ "$aur_pkgver" = "$local_pkgver" ]; then
+            echo "AUR already at $local_pkgver"
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "AUR needs update: ${aur_pkgver:-unknown} -> $local_pkgver"
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate package metadata
+        if: steps.bump.outputs.changed == 'true' || steps.aur.outputs.needed == 'true'
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/src:ro" -w /tmp archlinux:latest bash -c '
+            set -euo pipefail
+            pacman -Syu --noconfirm --needed base-devel git namcap >/dev/null
+            mkdir -p /tmp/pkg
+            tar -C /src --exclude=.git -cf - . | tar -C /tmp/pkg -xf -
+            cd /tmp/pkg
+            id -u builder >/dev/null 2>&1 || useradd -m builder
+            chown -R builder:builder /tmp/pkg
+            bash -n PKGBUILD
+            su - builder -c "cd /tmp/pkg && namcap PKGBUILD"
+            su - builder -c "cd /tmp/pkg && makepkg --printsrcinfo" > /tmp/pkg/.SRCINFO.generated
+            diff -u .SRCINFO .SRCINFO.generated
+          '
+
+      - name: Push package to AUR
+        if: steps.bump.outputs.changed == 'true' || steps.aur.outputs.needed == 'true'
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan aur.archlinux.org >> ~/.ssh/known_hosts
+
+          if git clone ssh://aur@aur.archlinux.org/opencode-git.git aur-repo; then
+            cd aur-repo
+          else
+            rm -rf aur-repo
+            mkdir aur-repo
+            cd aur-repo
+            git init
+            git remote add origin ssh://aur@aur.archlinux.org/opencode-git.git
+          fi
+
+          cp ../PKGBUILD ../.SRCINFO .
+          git config user.name "Sasha Marie te Rehorst"
+          git config user.email "sasha.marieterehorst@gmail.com"
+          git add PKGBUILD .SRCINFO
+
+          if git diff --cached --quiet; then
+            echo "AUR package is already up to date."
+            exit 0
+          fi
+
+          git commit -m "Update package"
+
+          pushed=0
+          for attempt in 1 2 3; do
+            if git push origin HEAD:master; then pushed=1; break; fi
+            git pull --rebase origin master || true
+            sleep 3
+          done
+          [ "$pushed" = 1 ]
+
+      - name: Trigger full build test
+        if: steps.bump.outputs.changed == 'true' || steps.aur.outputs.needed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run build-test --repo "${{ github.repository }}" --ref main

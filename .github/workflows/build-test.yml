@@ -1,0 +1,98 @@
+name: build-test
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Canary hebdomadaire. Le schedule GitHub peut être retardé/perdu ;
+    # le workflow reste dispatchable manuellement.
+    - cron: "0 4 * * 0"
+  push:
+    branches:
+      - main
+    paths:
+      - PKGBUILD
+      - .SRCINFO
+
+permissions:
+  contents: read
+  issues: write
+  actions: write
+
+concurrency:
+  group: build-test
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare cache dirs
+        run: mkdir -p ~/.bun/install/cache
+
+      - name: Cache bun
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.bun/install/cache
+          key: bun-${{ hashFiles('PKGBUILD') }}
+          restore-keys: |
+            bun-
+
+      - name: Build package in clean Arch container
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          docker run --rm \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "$PWD:/src:ro" \
+            -v "$PWD/out:/out" \
+            -v "$HOME/.bun/install/cache:/home/builder/.bun/install/cache" \
+            -w /tmp archlinux:latest bash -c '
+            set -euo pipefail
+            pacman -Syu --noconfirm --needed base-devel git namcap >/dev/null
+            mkdir -p /tmp/build
+            tar -C /src --exclude=.git -cf - . | tar -C /tmp/build -xf -
+            cd /tmp/build
+            if ! id -u builder >/dev/null 2>&1; then
+              groupadd -g "$HOST_GID" builder 2>/dev/null || true
+              useradd -m -u "$HOST_UID" -g "$HOST_GID" builder
+            fi
+            echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
+            chmod 0440 /etc/sudoers.d/builder
+            chown -R "$HOST_UID:$HOST_GID" /tmp/build
+            su - builder -c "cd /tmp/build && makepkg -s --noconfirm"
+            cp /tmp/build/*.pkg.tar.zst /out/
+            namcap PKGBUILD
+            namcap *.pkg.tar.zst
+          '
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode-git-pkg
+          path: out/*.pkg.tar.zst
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Trigger publish-bin
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run publish-bin --repo "${{ github.repository }}" --ref main -f build_run_id="${{ github.run_id }}" -f head_sha="${{ github.sha }}"
+
+      - name: Open issue on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          count=$(gh issue list --repo "${{ github.repository }}" --state open --search "build-test failed" --json number --jq 'length')
+          if [ "$count" = "0" ]; then
+            gh issue create --repo "${{ github.repository }}" \
+              --title "build-test failed on $(date -u +%Y-%m-%dT%H:%MZ)" \
+              --body "Build test failed: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          else
+            echo "An open build-test issue already exists."
+          fi
