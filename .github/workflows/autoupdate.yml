@@ -44,7 +44,7 @@ jobs:
           base=$(git -C /tmp/upstream merge-base HEAD "v${version}")
           rev=$(git -C /tmp/upstream rev-list --count "${base}..HEAD")
           hash=$(git -C /tmp/upstream rev-parse --short=7 HEAD)
-          new="${version}.r${rev}.g${hash}\"
+          new="${version}.r${rev}.g${hash}"
           old=$(sed -n 's/^pkgver=//p' PKGBUILD)
           if [ "$new" = "$old" ]; then
             echo "pkgver is already current: $new"
