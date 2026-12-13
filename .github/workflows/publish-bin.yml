@@ -17,6 +17,10 @@ permissions:
   contents: write
   actions: read
 
+concurrency:
+  group: publish-bin
+  cancel-in-progress: false
+
 jobs:
   publish:
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
