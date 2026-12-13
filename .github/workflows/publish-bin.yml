@@ -1,0 +1,120 @@
+name: publish-bin
+
+on:
+  workflow_run:
+    workflows: ["build-test"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: "build-test run ID"
+        required: true
+      head_sha:
+        description: "build-test commit SHA"
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.head_sha || github.event.workflow_run.head_sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: opencode-git-pkg
+          path: pkg
+          run-id: ${{ inputs.build_run_id || github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish binary release and AUR package
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          pkg=$(ls pkg/*.pkg.tar.zst | head -1)
+          asset=$(basename "$pkg")
+          pkgver=$(sed -n 's/^pkgver=//p' PKGBUILD)
+          sha=$(sha256sum "$pkg" | awk '{print $1}')
+          tag="bin-$pkgver"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$asset"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "$pkg" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" "$pkg" --repo "$GITHUB_REPOSITORY" \
+              --title "opencode-git-bin $pkgver" \
+              --notes "Prebuilt binary for $pkgver"
+          fi
+          mkdir -p bin
+          cat > bin/PKGBUILD <<'PKGEOF'
+          pkgname=opencode-git-bin
+          pkgver=@PKGVER@
+          pkgrel=1
+          pkgdesc='The open source coding agent (prebuilt dev binary)'
+          arch=('x86_64')
+          url='@REPOURL@'
+          license=('MIT')
+          depends=('curl' 'fzf' 'git' 'glibc' 'icu' 'ripgrep')
+          provides=('opencode')
+          conflicts=('opencode' 'opencode-git')
+          options=('!strip' '!debug')
+          source=("@ASSET@::@URL@")
+          sha256sums=('@SHA@')
+          package() {
+            bsdtar -xf "$srcdir/@ASSET@" -C "$pkgdir"
+            rm -f "$pkgdir/.PKGINFO" "$pkgdir/.MTREE" "$pkgdir/.BUILDINFO" "$pkgdir/.INSTALL"
+          }
+          PKGEOF
+          sed -i "s|@PKGVER@|$pkgver|g; s|@ASSET@|$asset|g; s|@SHA@|$sha|g; s|@URL@|$url|g; s|@REPOURL@|https://github.com/$GITHUB_REPOSITORY|g" bin/PKGBUILD
+          cat > bin/.SRCINFO <<'SRCEOF'
+          pkgbase = opencode-git-bin
+          	pkgdesc = The open source coding agent (prebuilt dev binary)
+          	pkgver = @PKGVER@
+          	pkgrel = 1
+          	url = @REPOURL@
+          	arch = x86_64
+          	license = MIT
+          	depends = curl
+          	depends = fzf
+          	depends = git
+          	depends = glibc
+          	depends = icu
+          	depends = ripgrep
+          	provides = opencode
+          	conflicts = opencode
+          	conflicts = opencode-git
+          	source = @ASSET@::@URL@
+          	sha256sums = @SHA@
+          pkgname = opencode-git-bin
+          SRCEOF
+          sed -i "s|@PKGVER@|$pkgver|g; s|@ASSET@|$asset|g; s|@SHA@|$sha|g; s|@URL@|$url|g; s|@REPOURL@|https://github.com/$GITHUB_REPOSITORY|g" bin/.SRCINFO
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan aur.archlinux.org >> ~/.ssh/known_hosts
+          rm -rf aur-bin
+          if git clone ssh://aur@aur.archlinux.org/opencode-git-bin.git aur-bin; then
+            cd aur-bin
+          else
+            mkdir aur-bin
+            cd aur-bin
+            git init
+            git remote add origin ssh://aur@aur.archlinux.org/opencode-git-bin.git
+          fi
+          cp ../bin/PKGBUILD ../bin/.SRCINFO .
+          git config user.name "Sasha Marie te Rehorst"
+          git config user.email "sasha.marieterehorst@gmail.com"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR bin package already up to date."
+            exit 0
+          fi
+          git commit -m "Update package"
+          git push origin HEAD:master

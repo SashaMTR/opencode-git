@@ -1,0 +1,12 @@
+# makepkg
+src/
+pkg/
+*.pkg.tar.*
+*.log
+
+# source mirror created by makepkg
+opencode/
+
+# editors
+*.swp
+*~
