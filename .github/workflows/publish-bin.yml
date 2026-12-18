@@ -45,7 +45,14 @@ jobs:
           set -euo pipefail
           pkg=$(ls pkg/*.pkg.tar.zst | head -1)
           asset=$(basename "$pkg")
-          pkgver=$(sed -n 's/^pkgver=//p' PKGBUILD)
+          # pkgver() bumps the version during the build, so the built artifact
+          # is the source of truth: release tag and AUR -bin version must match
+          # the payload, not the PKGBUILD used to start the build.
+          base="${asset%.pkg.tar.zst}"
+          base="${base%-x86_64}"
+          base="${base%-aarch64}"
+          base="${base%-*}"
+          pkgver="${base#opencode-git-}"
           sha=$(sha256sum "$pkg" | awk '{print $1}')
           tag="bin-$pkgver"
           url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$asset"
